@@ -8,7 +8,6 @@
   4) infer      : 웹캠에서 [포즈 모델 -> 분류기 -> 연속 프레임 안정화] 실행
 
 사용 예:
-  set KMP_DUPLICATE_LIB_OK=TRUE
   python pose_gesture.py train-pose --epochs 100
   python pose_gesture.py extract --root hand4 --pose runs/pose/train/weights/best.pt
   python pose_gesture.py train-clf --npz hand_feats.npz --out gesture_clf.joblib
@@ -23,6 +22,10 @@ import yaml
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 TIPS = [4, 8, 12, 16, 20]   # 엄지~새끼 손끝 (MediaPipe/Ultralytics 21점 규약)
+
+# 클래스별 기본 임계값: 해당 클래스 확률이 이 값 이상이면 그 클래스로 인식.
+# 명령줄 --class-thr 로 덮어쓸 수 있고, 여기에 없는 클래스는 --thr 값을 씁니다.
+DEFAULT_CLASS_THR = {"right": 0.45, "left": 0.45, "palm": 0.6, "fist": 0.2}
 
 
 # ───────────────────────── 특징 추출 ─────────────────────────
@@ -86,6 +89,72 @@ def pick_device(arg="auto"):
     return "cpu"
 
 
+def parse_class_thr(items, names, default):
+    """['fist=0.4', 'left=0.5,right=0.5'] -> {클래스: 임계값}. 기본은 DEFAULT_CLASS_THR, 거기에도 없으면 default."""
+    thr = {n: float(DEFAULT_CLASS_THR.get(n, default)) for n in names}
+    for item in items or []:
+        for tok in str(item).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "=" not in tok:
+                raise SystemExit(f"--class-thr 형식 오류: '{tok}' (예: fist=0.4)")
+            k, v = tok.split("=", 1)
+            k = k.strip()
+            if k not in thr:
+                raise SystemExit(f"--class-thr: 알 수 없는 클래스 '{k}' (가능: {names})")
+            try:
+                val = float(v)
+            except ValueError:
+                raise SystemExit(f"--class-thr: '{tok}'의 값이 숫자가 아닙니다")
+            if not 0.0 < val <= 1.0:
+                raise SystemExit(f"--class-thr: {k}의 값은 0~1 사이여야 합니다 (입력: {val})")
+            thr[k] = val
+    return thr
+
+
+def decide_label(proba, names, thr):
+    """클래스별 임계값을 넘은 후보 중 확률이 가장 높은 것을 선택. 없으면 ('unknown', 최대확률)."""
+    cands = [(float(q), n) for n, q in zip(names, proba) if q >= thr[n]]
+    if not cands:
+        return "unknown", float(max(proba))
+    q, n = max(cands)
+    return n, q
+
+
+def open_capture(src):
+    """웹캠 번호('0','1',...) 또는 영상 파일/스트림 주소를 연다. 실패하면 None.
+    Windows에서는 DSHOW -> MSMF -> 기본 순으로 시도한다."""
+    import sys
+    import cv2
+    s = str(src)
+    if s.isdigit():
+        backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY] if sys.platform == "win32" else [cv2.CAP_ANY]
+        for b in backends:
+            cap = cv2.VideoCapture(int(s), b)
+            if cap.isOpened():
+                return cap
+            cap.release()
+        return None
+    cap = cv2.VideoCapture(s)
+    if cap.isOpened():
+        return cap
+    cap.release()
+    return None
+
+
+NO_CAM_MSG = """❌ 카메라(또는 영상)를 열 수 없습니다.
+   - 웹캠이 연결돼 있는지 확인하세요. 데스크톱 PC에는 웹캠이 없을 수 있습니다.
+   - 다른 프로그램(Zoom, Teams, 카메라 앱 등)이 카메라를 쓰고 있으면 종료하세요.
+   - Windows 설정 > 개인 정보 및 보안 > 카메라에서 '데스크톱 앱이 카메라에 액세스하도록 허용'을 켜세요.
+   - 카메라가 여러 개면 --cam 1, --cam 2 처럼 번호를 바꿔 보세요.
+   - 웹캠이 없으면 영상 파일(--cam test.mp4)이나 스마트폰 웹캠 앱(DroidCam, Iriun 등)의 주소를 쓸 수 있습니다."""
+
+HEADLESS_MSG = """❌ 이 OpenCV는 화면 표시(imshow)를 지원하지 않는 'headless' 빌드입니다. 아래로 교체하세요.
+   pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python opencv-contrib-python-headless
+   pip install "opencv-python==4.11.0.86" """
+
+
 # ───────────────────────── 1) 포즈 모델 학습 ─────────────────────────
 def cmd_train_pose(a):
     from ultralytics import YOLO
@@ -123,11 +192,24 @@ def cmd_extract(a):
         img_dir, lbl_dir = root / "images" / sp, root / "labels" / sp
         if not img_dir.exists():
             continue
-        paths = sorted(str(p) for p in img_dir.iterdir() if p.suffix.lower() in IMG_EXTS)
-        for i in range(0, len(paths), 32):
-            for r in model.predict(paths[i:i + 32], stream=True, verbose=False, imgsz=a.imgsz, conf=a.conf, device=dev):
-                lbl = lbl_dir / (Path(r.path).stem + ".txt")
-                if not lbl.exists():
+        # 주의: 경로 '리스트'를 넘기면 Ultralytics가 전체 이미지를 한꺼번에 메모리에 올려 하나의 거대한
+        # 배치로 추론하므로 GPU/RAM이 터진다. 폴더 경로를 넘기면 batch 단위로 스트리밍 처리한다.
+        n_img = 0
+        for r in model.predict(str(img_dir), stream=True, verbose=False, imgsz=a.imgsz,
+                               conf=a.conf, device=dev, batch=a.batch):
+            n_img += 1
+            if n_img % 2000 == 0:
+                print(f"  [{sp}] {n_img}장 처리 중...")
+            lbl = lbl_dir / (Path(r.path).stem + ".txt")
+            if not lbl.exists():
+                continue
+            H, W = r.orig_shape
+            has_det = r.boxes is not None and len(r.boxes) > 0 and r.keypoints is not None
+            det = r.boxes.xyxy.cpu().numpy() if has_det else None
+            kp = r.keypoints.xy.cpu().numpy() if has_det else None
+            for ln in lbl.read_text().splitlines():
+                p = ln.split()
+                if len(p) < 5:
                     continue
                 H, W = r.orig_shape
                 has_det = r.boxes is not None and len(r.boxes) > 0 and r.keypoints is not None
@@ -173,7 +255,7 @@ def cmd_train_clf(a):
     Xtr, ytr = balance(X[tr], y[tr])
     clf = make_pipeline(StandardScaler(),
                         MLPClassifier(hidden_layer_sizes=(128, 64), max_iter=600,
-                                      early_stopping=True, random_state=0))
+                                      early_stopping=len(Xtr) >= 200, random_state=0))   # 샘플이 너무 적으면 early_stopping 불가
     clf.fit(Xtr, ytr)
     if va.any():
         pred = clf.predict(X[va])
@@ -181,6 +263,20 @@ def cmd_train_clf(a):
         print(classification_report(y[va], pred, labels=labels, target_names=names, zero_division=0))
         print("혼동 행렬 (행=정답, 열=예측):")
         print(confusion_matrix(y[va], pred, labels=labels))
+        # 클래스별 추천 임계값: val에서 '그 클래스라고 판정한 것 중 맞은 비율(정밀도)'이 90% 이상이 되는 최소 확률
+        P = clf.predict_proba(X[va])
+        rec = []
+        for k, n in enumerate(names):
+            is_k = y[va] == k
+            best = None
+            for t in np.arange(0.05, 0.951, 0.05):
+                sel = P[:, k] >= t
+                if sel.sum() >= 5 and is_k[sel].mean() >= 0.9:
+                    best = round(float(t), 2)
+                    break
+            rec.append(f"{n}={best}" if best else f"{n}=(90% 달성 불가)")
+        print("\n추천 임계값 (val 정밀도 90% 기준, hand4 데이터 기준이라 웹캠에서는 조정 필요):")
+        print("  --class-thr " + " ".join(rec))
     else:
         print("val 샘플이 없어 검증을 건너뜀")
     joblib.dump({"clf": clf, "names": names}, a.out)
@@ -198,35 +294,60 @@ def cmd_infer(a):
     dev = pick_device(a.device)
     pose = YOLO(a.pose)
     hist = deque(maxlen=a.stable)
-    cap = cv2.VideoCapture(a.cam)
-    while cap.isOpened():
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if a.mirror:
-            frame = cv2.flip(frame, 1)   # 학습 이미지와 같은 좌우 기준이어야 함
-        res = pose.predict(frame, verbose=False, imgsz=a.imgsz, conf=a.conf, device=dev)[0]
-        label, prob = None, 0.0
-        if res.boxes is not None and len(res.boxes) > 0 and res.keypoints is not None:
-            i = int(res.boxes.conf.argmax())
-            kp = res.keypoints.xy[i].cpu().numpy()
-            x1, y1, x2, y2 = map(int, res.boxes.xyxy[i].tolist())
-            proba = clf.predict_proba([kpts_to_feat(kp)])[0]
-            j = int(proba.argmax())
-            label, prob = (names[j], float(proba[j])) if proba[j] >= a.thr else ("unknown", float(proba[j]))
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            for x, y in kp:
-                cv2.circle(frame, (int(x), int(y)), 3, (0, 0, 255), -1)
-            cv2.putText(frame, f"{label} {prob:.2f}", (x1, max(y1 - 8, 12)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-        hist.append(label)
-        if len(hist) == hist.maxlen and len(set(hist)) == 1 and hist[0] not in (None, "unknown"):
-            cv2.putText(frame, f"ACTION: {hist[0]}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
-        cv2.imshow("gesture", frame)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-    cap.release()
-    cv2.destroyAllWindows()
+    cap = open_capture(a.cam)
+    if cap is None:
+        print(NO_CAM_MSG)
+        return
+    thr = parse_class_thr(a.class_thr, names, a.thr)
+    print("클래스별 임계값:", thr)
+    floor = min(a.conf, 0.05)   # 약한 검출도 일단 받아서 '왜 안 잡히는지' 화면에 보여주기 위함
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if a.mirror:
+                frame = cv2.flip(frame, 1)   # 학습 이미지와 같은 좌우 기준이어야 함
+            res = pose.predict(frame, verbose=False, imgsz=a.imgsz, conf=floor, device=dev)[0]
+            label, dbg = None, []
+            if res.boxes is not None and len(res.boxes) > 0 and res.keypoints is not None:
+                i = int(res.boxes.conf.argmax())
+                pconf = float(res.boxes.conf[i])
+                kp = res.keypoints.xy[i].cpu().numpy()
+                x1, y1, x2, y2 = map(int, res.boxes.xyxy[i].tolist())
+                proba = clf.predict_proba([kpts_to_feat(kp)])[0]
+                prob = float(proba.max())
+                strong = pconf >= a.conf          # 포즈 모델이 손으로 충분히 확신하는가
+                if strong:
+                    label, prob = decide_label(proba, names, thr)
+                color = (0, 255, 0) if strong else (0, 165, 255)   # 주황색 = 손 검출 신뢰도 부족(무시됨)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                for x, y in kp:
+                    cv2.circle(frame, (int(x), int(y)), 3, (0, 0, 255), -1)
+                cv2.putText(frame, f"{label or 'weak-hand'} {prob:.2f}", (x1, max(y1 - 8, 12)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                dbg = [f"pose conf: {pconf:.2f} (min {a.conf})"] + [f"{n}: {q:.2f} / {thr[n]:.2f}" + (" OK" if q >= thr[n] else "") for n, q in zip(names, proba)]
+            else:
+                dbg = ["NO HAND (pose model found nothing)"]
+            hist.append(label)
+            if len(hist) == hist.maxlen and len(set(hist)) == 1 and hist[0] not in (None, "unknown"):
+                cv2.putText(frame, f"ACTION: {hist[0]}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
+            if not a.no_debug:
+                for k, t in enumerate(dbg):
+                    cv2.putText(frame, t, (10, 60 + 22 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 1)
+            try:
+                cv2.imshow("gesture", frame)
+            except cv2.error:
+                print(HEADLESS_MSG)
+                break
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+    finally:
+        cap.release()
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            pass
 
 
 # ───────────────────────── CLI ─────────────────────────
@@ -257,6 +378,7 @@ def main():
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--conf", type=float, default=0.25)
     p.add_argument("--iou", type=float, default=0.3, help="GT 박스와 포즈 검출 박스 매칭 최소 IoU")
+    p.add_argument("--batch", type=int, default=16, help="추론 배치 크기 (GPU 메모리 부족하면 줄이기)")
     p.add_argument("--device", default="auto", help="auto(GPU 우선) | 0 | cpu")
     p.set_defaults(fn=cmd_extract)
 
@@ -268,10 +390,13 @@ def main():
     p = sub.add_parser("infer")
     p.add_argument("--pose", required=True)
     p.add_argument("--clf", default="gesture_clf.joblib")
-    p.add_argument("--cam", type=int, default=0)
+    p.add_argument("--cam", default="0", help="웹캠 번호(0,1,...) 또는 영상 파일/스트림 주소")
     p.add_argument("--imgsz", type=int, default=640)
-    p.add_argument("--conf", type=float, default=0.4)
-    p.add_argument("--thr", type=float, default=0.6, help="분류 확률이 이보다 낮으면 unknown")
+    p.add_argument("--conf", type=float, default=0.25, help="손 검출 최소 신뢰도 (낮추면 주먹/가리키기도 잡히기 쉬움)")
+    p.add_argument("--thr", type=float, default=0.6, help="DEFAULT_CLASS_THR에 없는 클래스의 임계값")
+    p.add_argument("--class-thr", nargs="*", default=None, metavar="CLASS=값",
+                   help="클래스별 임계값. 예: --class-thr fist=0.4 left=0.5 right=0.5 palm=0.8")
+    p.add_argument("--no-debug", action="store_true", help="화면의 클래스별 확률/신뢰도 표시 끄기")
     p.add_argument("--stable", type=int, default=8, help="같은 결과가 연속 N프레임이어야 ACTION 표시")
     p.add_argument("--mirror", action="store_true", help="셀카처럼 좌우 반전해서 입력")
     p.add_argument("--device", default="auto", help="auto(GPU 우선) | 0 | cpu")

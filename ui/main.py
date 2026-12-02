@@ -1,9 +1,16 @@
 """실행: python main.py
 구조: [카메라+YOLO 스레드] --queue--> [Tk 오버레이/동작창/카메라창 (메인 스레드)]
 """
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "ui"))
+
+
 import ctypes
 import queue
 import threading
+import time
 import traceback
 
 import cv2
@@ -11,10 +18,15 @@ import cv2
 import config
 from Action import SlideController
 from Coords import CoordMapper
-from Detector import HandDetector, Detection
+from pose_detector import PoseHandDetector as HandDetector
+from Detector import Detection
 from Overlay import Overlay
 from preview import PreviewWindow, Shared
 from Stabilizer import GestureStabilizer
+
+NO_CAMERA_MSG = ("카메라를 열 수 없습니다. 자동으로 다시 연결을 시도합니다.\n"
+                 "- 다른 앱(줌, 카톡 등)이 카메라를 쓰는 중인지 확인\n"
+                 "- 윈도우 설정 > 개인정보 > 카메라 허용 확인")
 
 
 def hex_to_bgr(h: str):
@@ -43,6 +55,18 @@ def open_camera(shared: Shared):
 def vision_loop(events: queue.Queue, stop: threading.Event, shared: Shared,
                 screen_w: int, screen_h: int):
     cap = None
+    cam_state = None
+    retry_sec = getattr(config, "CAMERA_RETRY_SEC", 3)
+    fail_limit = getattr(config, "CAMERA_FAIL_LIMIT", 30)
+
+    def set_camera(ok: bool):
+        """상태가 바뀔 때만 동작 창에 ON/OFF 알림."""
+        nonlocal cam_state
+        if ok != cam_state:
+            cam_state = ok
+            events.put(("camera", ok))
+            print("[CAMERA]", "ON" if ok else "OFF")
+
     try:
         shared.message = "모델 불러오는 중... (처음엔 몇 초 걸려요)"
         detector = HandDetector()
@@ -51,25 +75,34 @@ def vision_loop(events: queue.Queue, stop: threading.Event, shared: Shared,
         ctrl = SlideController()
         mapper = CoordMapper(config.FRAME_W, config.FRAME_H, screen_w, screen_h)
 
-        cap = open_camera(shared)
-        if cap is None:
-            msg = ("카메라를 열 수 없습니다.\n"
-                   "- 다른 앱(줌, 카톡 등)이 카메라를 쓰는 중인지 확인\n"
-                   "- 윈도우 설정 > 개인정보 > 카메라 허용 확인")
-            print("[ERROR]", msg)
-            shared.message = msg
-            return
-
         was_continuous = False
         last_cont = None
         fail = 0
+        last_try = 0.0
         while not stop.is_set():
+            # ---- 카메라가 꺼져 있으면: OFF 표시하고 주기적으로 재연결 시도 ----
+            if cap is None:
+                if time.time() - last_try >= retry_sec:
+                    last_try = time.time()
+                    cap = open_camera(shared)
+                if cap is None:
+                    set_camera(False)
+                    shared.frame = None
+                    shared.message = NO_CAMERA_MSG
+                    time.sleep(0.1)
+                    continue
+                fail = 0
+                set_camera(True)
+
             ok, frame = cap.read()
             if not ok:
                 fail += 1
-                if fail > 30:
-                    shared.message = "카메라 영상을 읽지 못하고 있어요."
+                if fail > fail_limit:           # 연결이 끊긴 것으로 판단
+                    cap.release()
+                    cap = None
+                    set_camera(False)
                     shared.frame = None
+                    shared.message = "카메라 연결이 끊겼어요. 다시 연결을 시도합니다..."
                 continue
             fail = 0
             if config.MIRROR:
@@ -122,7 +155,10 @@ def draw_preview(frame, det: "Detection | None", action, progress):
     if det:
         x1, y1, x2, y2 = map(int, det.bbox)
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 4)
-        tag = f"{det.label} {det.conf:.2f}"
+        if det.keypoints is not None:                    # 관절 점 표시 (손 모양 판별 확인용)
+            for px_, py_ in det.keypoints:
+                cv2.circle(frame, (int(px_), int(py_)), 3, (0, 255, 255), -1)
+        tag = f"{det.label} {det.conf:.2f}" + (f" [{det.info}]" if det.info else "")
         (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)
         cv2.rectangle(frame, (x1, max(y1 - th - 14, 0)), (x1 + tw + 10, max(y1, th + 14)), color, -1)
         cv2.putText(frame, tag, (x1 + 5, max(y1 - 8, th + 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.9,

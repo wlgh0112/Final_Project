@@ -1,5 +1,5 @@
 """화면 전체를 덮는 투명 오버레이(클릭 통과): 레이저 포인터, 판서.
-동작 표시는 panel.py의 작은 창이 담당."""
+동작/카메라 상태 표시는 panel.py의 작은 창이 담당."""
 import queue
 import threading
 import tkinter as tk
@@ -105,6 +105,8 @@ class Overlay:
                         self._toast(*args)
                 elif ev == "status":
                     self.panel.set_status(*args)
+                elif ev == "camera":
+                    self.panel.set_camera(*args)
         except queue.Empty:
             pass
         self.canvas.tag_raise("pointer")

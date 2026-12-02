@@ -53,6 +53,12 @@ MIRROR = True
 SHOW_PREVIEW = True
 PREVIEW_W, PREVIEW_H = 400, 300
 
+# ---------- 포즈 모델 / 분류기 ----------
+POSE_MODEL_PATH = r"C:\Users\user\Documents\Final_Project\pose-estimation\runs\pose\train\weights\best.pt"
+CLF_PATH = r"C:\Users\user\Documents\Final_Project\pose-estimation\gesture_clf.joblib"
+POSE_CONF = 0.25
+CLASS_THR = 0.7
+
 # ---------- 좌표 변환 ----------
 ROI_MARGIN = 0.15
 SMOOTHING_ALPHA = 0.35

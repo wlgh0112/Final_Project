@@ -4,13 +4,14 @@
 제스처 판정만 [포즈 모델 -> 분류기]로 바꾼 버전. pose_gesture.py와 같은 폴더에 두세요.
 
 실행 예:
-  python virtual_controller_pose.py --pose runs/pose/train/weights/best.pt --clf gesture_clf.joblib --dry-run
-  python virtual_controller_pose.py --pose ... --clf ... --det best.pt     # 기존 검출 모델과 일치할 때만 입력
+  python virtual_controller_pose.py --pose runs/pose/train/weights/best.pt --clf gesture_clf.joblib --no-mirror --dry-run
+  python virtual_controller_pose.py --pose runs/pose/train/weights/best.pt --clf gesture_clf.joblib --no-mirror # 실제 실행
 """
 import argparse
 import time
 
-from pose_gesture import kpts_to_feat, pick_device
+from pose_gesture import (HEADLESS_MSG, NO_CAM_MSG, decide_label, kpts_to_feat, open_capture,
+                          parse_class_thr, pick_device)
 
 # ----------------------------------------------------------------
 # [설정 영역] 클래스 이름은 분류기의 클래스(hand4의 names)와 일치해야 합니다.
@@ -53,14 +54,16 @@ def run(a):
 
     pack = joblib.load(a.clf)
     clf, names = pack["clf"], pack["names"]
+    thr = parse_class_thr(a.class_thr, names, a.thr)
+    print("클래스별 임계값:", thr)
     dev = pick_device(a.device)
     pose = YOLO(a.pose)
     det = YOLO(a.det) if a.det else None
     print(f"✅ 로드 완료 | 클래스: {names} | 일치 검증 모드: {'ON' if det else 'OFF'} | dry-run: {a.dry_run}")
 
-    cap = cv2.VideoCapture(a.cam)
-    if not cap.isOpened():
-        print("❌ 웹캠을 열 수 없습니다.")
+    cap = open_capture(a.cam)
+    if cap is None:
+        print(NO_CAM_MSG)
         return
     trig = Trigger(KEYMAP, COOLDOWN, a.streak)
     print("🚀 시작! 종료: 'q'")
@@ -81,9 +84,7 @@ def run(a):
                 i = int(res.boxes.conf.argmax())
                 kp = res.keypoints.xy[i].cpu().numpy()
                 proba = clf.predict_proba([kpts_to_feat(kp)])[0]
-                j = int(proba.argmax())
-                prob = float(proba[j])
-                label = names[j] if prob >= a.thr else "unknown"
+                label, prob = decide_label(proba, names, thr)
 
                 # 선택: 기존 검출 모델과 결과가 같을 때만 인정 (오작동 방지)
                 if det is not None and label != "unknown":
@@ -106,12 +107,19 @@ def run(a):
                             (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
                 print(f"[{time.strftime('%H:%M:%S')}] {label} -> {key}")
 
-            cv2.imshow("Virtual Controller (pose)", shown)
+            try:
+                cv2.imshow("Virtual Controller (pose)", shown)
+            except cv2.error:
+                print(HEADLESS_MSG)
+                break
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
     finally:
         cap.release()
-        cv2.destroyAllWindows()
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            pass
         print("👋 컨트롤러를 종료합니다.")
 
 
@@ -120,11 +128,13 @@ if __name__ == "__main__":
     ap.add_argument("--pose", required=True, help="포즈 모델 가중치 (best.pt)")
     ap.add_argument("--clf", default="gesture_clf.joblib")
     ap.add_argument("--det", default=None, help="기존 검출 모델(best.pt). 주면 두 모델 결과가 같을 때만 입력")
-    ap.add_argument("--cam", type=int, default=0)
+    ap.add_argument("--cam", default="0", help="웹캠 번호(0,1,...) 또는 영상 파일/스트림 주소")
     ap.add_argument("--imgsz", type=int, default=640)
-    ap.add_argument("--conf", type=float, default=0.5)
+    ap.add_argument("--conf", type=float, default=0.25, help="손 검출 최소 신뢰도")
     ap.add_argument("--det-conf", dest="det_conf", type=float, default=0.5)
-    ap.add_argument("--thr", type=float, default=0.7, help="분류 확률 하한 (미만이면 unknown)")
+    ap.add_argument("--thr", type=float, default=0.7, help="DEFAULT_CLASS_THR에 없는 클래스의 임계값")
+    ap.add_argument("--class-thr", nargs="*", default=None, metavar="CLASS=값",
+                    help="클래스별 임계값. 예: --class-thr fist=0.4 left=0.5 right=0.5 palm=0.8")
     ap.add_argument("--streak", type=int, default=STREAK_THRESHOLD)
     ap.add_argument("--no-mirror", action="store_true")
     ap.add_argument("--device", default="auto", help="auto(GPU 우선) | 0 | cpu")

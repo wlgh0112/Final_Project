@@ -1,6 +1,12 @@
 """실행: python main.py
 구조: [카메라+YOLO 스레드] --queue--> [Tk 오버레이/동작창/카메라창 (메인 스레드)]
 """
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "ui"))
+
+
 import ctypes
 import queue
 import threading
@@ -12,7 +18,8 @@ import cv2
 import config
 from Action import SlideController
 from Coords import CoordMapper
-from Detector import HandDetector, Detection
+from pose_detector import PoseHandDetector as HandDetector
+from Detector import Detection
 from Overlay import Overlay
 from preview import PreviewWindow, Shared
 from Stabilizer import GestureStabilizer

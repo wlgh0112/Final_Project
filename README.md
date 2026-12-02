@@ -12,10 +12,7 @@ conda create -n yolo26 python=3.11 -y
 conda activate yolo26
 
 2. 모델 학습에 필요한 가상환경 구축 명령어
-python -m pip install -U ultralytics "numpy==1.26.4" "opencv-python==4.11.0.86"
-pip install pyyaml roboflow
-python -m pip install roboflow
-pip install pyautogui
+python -m pip install -U ultralytics "numpy==1.26.4" "opencv-python==4.11.0.86" scikit-learn joblib pyyaml roboflow pyautogui
 
 3. GPU를 사용하여 학습시키기 위해 GPU용 파이토치 만들기
 pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121

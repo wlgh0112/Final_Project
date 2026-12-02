@@ -124,31 +124,32 @@ def cmd_extract(a):
         if not img_dir.exists():
             continue
         paths = sorted(str(p) for p in img_dir.iterdir() if p.suffix.lower() in IMG_EXTS)
-        for r in model.predict(paths, stream=True, verbose=False, imgsz=a.imgsz, conf=a.conf, device=dev):
-            lbl = lbl_dir / (Path(r.path).stem + ".txt")
-            if not lbl.exists():
-                continue
-            H, W = r.orig_shape
-            has_det = r.boxes is not None and len(r.boxes) > 0 and r.keypoints is not None
-            det = r.boxes.xyxy.cpu().numpy() if has_det else None
-            kp = r.keypoints.xy.cpu().numpy() if has_det else None
-            for ln in lbl.read_text().splitlines():
-                p = ln.split()
-                if len(p) < 5:
+        for i in range(0, len(paths), 32):
+            for r in model.predict(paths[i:i + 32], stream=True, verbose=False, imgsz=a.imgsz, conf=a.conf, device=dev):
+                lbl = lbl_dir / (Path(r.path).stem + ".txt")
+                if not lbl.exists():
                     continue
-                c = int(float(p[0]))
-                gt = yolo_to_xyxy(*map(float, p[1:5]), W, H)
-                tot[names[c]] += 1
-                if not has_det:
-                    continue
-                ious = [iou_xyxy(gt, d) for d in det]
-                j = int(np.argmax(ious))
-                if ious[j] < a.iou:
-                    continue
-                X.append(kpts_to_feat(kp[j]))
-                y.append(c)
-                split.append(sp)
-                hit[names[c]] += 1
+                H, W = r.orig_shape
+                has_det = r.boxes is not None and len(r.boxes) > 0 and r.keypoints is not None
+                det = r.boxes.xyxy.cpu().numpy() if has_det else None
+                kp = r.keypoints.xy.cpu().numpy() if has_det else None
+                for ln in lbl.read_text().splitlines():
+                    p = ln.split()
+                    if len(p) < 5:
+                        continue
+                    c = int(float(p[0]))
+                    gt = yolo_to_xyxy(*map(float, p[1:5]), W, H)
+                    tot[names[c]] += 1
+                    if not has_det:
+                        continue
+                    ious = [iou_xyxy(gt, d) for d in det]
+                    j = int(np.argmax(ious))
+                    if ious[j] < a.iou:
+                        continue
+                    X.append(kpts_to_feat(kp[j]))
+                    y.append(c)
+                    split.append(sp)
+                    hit[names[c]] += 1
         print(f"[{sp}] 처리 완료")
 
     print("\n클래스별 키포인트 추출 성공률 (성공/전체):")

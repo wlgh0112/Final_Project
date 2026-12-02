@@ -14,5 +14,3 @@ runs/
 # 대용량 모델 가중치 파일
 *.pt
 *.onnx
-*.npz
-*.joblib

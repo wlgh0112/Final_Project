@@ -1,7 +1,7 @@
-
 """화면 구석의 동작 표시 창.
 - 대기 모드: 작고 반투명 (슬라이드를 덜 가림) - 손 인식 상태만 한 줄로 표시
 - 동작 모드: 동작이 실행되면 커지고 불투명해지면서 동작 색 배경 + 큰 글씨로 강조
+- 오른쪽 위 배지: 카메라 ON / OFF 표시. OFF면 본문에도 '카메라 꺼짐' 안내
 - 오른쪽 아래 모서리를 기준으로 커지고 줄어듦. 마우스로 끌어서 위치 이동 가능,
   클릭해도 PPT 포커스를 뺏지 않음."""
 import time
@@ -43,6 +43,7 @@ class ActionPanel:
         self.cur_w, self.cur_h, self.cur_a = self.CW, self.CH, config.PANEL_IDLE_ALPHA
         self.mode = "idle"
         self.state = (None, None, 0.0)
+        self.camera_ok = None                # None: 아직 모름 / True: ON / False: OFF
         self.flash_text, self.flash_color, self.flash_until = "", config.IDLE_COLOR, 0.0
         self.view = self._view()
         self._key = None
@@ -53,6 +54,14 @@ class ActionPanel:
     # ----- 외부에서 호출 -----
     def set_status(self, raw_label, action, progress):
         self.state = (raw_label, action, progress)
+        self._refresh()
+
+    def set_camera(self, ok: bool):
+        """카메라 연결 상태가 바뀔 때 호출."""
+        if ok == self.camera_ok:
+            return
+        self.camera_ok = ok
+        self._key = None                     # 같은 내용이어도 다시 그리기
         self._refresh()
 
     def flash(self, text, color):
@@ -69,6 +78,9 @@ class ActionPanel:
         raw, action, progress = self.state
         if time.time() < self.flash_until:
             return ("active", self.flash_text, self.flash_color, "동작 실행!", 1.0, 34, None)
+        if self.camera_ok is False:
+            return ("idle", "카메라 꺼짐", DARK, "카메라 연결을 확인하세요", 0.0, 20,
+                    config.CAMERA_STATUS_COLORS["disconnected"])
         if action in config.CONTINUOUS_ACTIONS:
             return ("active", config.ACTION_LABELS[action], config.ACTION_COLORS[action],
                     f"인식: {raw}" if raw else "", 1.0, 31, None)
@@ -146,6 +158,25 @@ class ActionPanel:
         c.create_rectangle(14, bar_y, W - 14, bar_y + 5, fill="#374151", outline="")
         if progress > 0:
             c.create_rectangle(14, bar_y, 14 + (W - 28) * progress, bar_y + 5, fill=bar_fill, outline="")
+
+        if config.SHOW_CAMERA_STATUS and self.camera_ok is not None:
+            self._badge(W)
+
+    def _badge(self, W):
+        """오른쪽 위 카메라 ON/OFF 배지. 어두운 바탕 + 색 점이라 어떤 배경색에서도 잘 보임."""
+        key = "connected" if self.camera_ok else "disconnected"
+        color = config.CAMERA_STATUS_COLORS[key]
+        text = config.CAMERA_STATUS_LABELS[key]
+        c = self.c
+        tmp = c.create_text(0, 0, text=text, font=px(12))
+        x1, _, x2, _ = c.bbox(tmp)
+        c.delete(tmp)
+        pw, ph = (x2 - x1) + 36, 22
+        right = W - 10
+        left, top = right - pw, 8
+        c.create_rectangle(left, top, right, top + ph, fill=DARK, outline="white", width=1)
+        c.create_oval(left + 8, top + 6, left + 18, top + 16, fill=color, outline="")
+        c.create_text(left + 24, top + ph // 2, text=text, anchor="w", fill="white", font=px(12))
 
     # ----- 드래그로 이동 -----
     def _drag_start(self, e):

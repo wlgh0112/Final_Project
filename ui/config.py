@@ -1,10 +1,9 @@
-
 """설정 모음. 팀원이 코드 건드리지 않고 여기만 수정하면 되도록 분리."""
 import subprocess
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_MODEL_PATH = "runs/detect/train/weights/best.pt"
+DEFAULT_MODEL_PATH = "runs/runs/pose/train/weights/best.pt"
 
 
 def resolve_model_path(default_path: str = DEFAULT_MODEL_PATH) -> str:
@@ -31,15 +30,15 @@ def resolve_model_path(default_path: str = DEFAULT_MODEL_PATH) -> str:
     except Exception:
         pass
 
-    # 3순위: runs/detect 아래 가장 최근에 만들어진 best.pt
+    # 3순위: runs 아래 가장 최근에 만들어진 best.pt
     candidates = []
     for base in (BASE_DIR, Path.cwd()):
-        candidates += list((base / "runs" / "detect").glob("**/weights/best.pt"))
+        candidates += list((base / "runs").glob("**/weights/best.pt"))
     if candidates:
         return str(max(candidates, key=lambda p: p.stat().st_mtime))
 
-    # 4순위: 기본 경로
-    return default_path
+    # 4순위: 기본 경로 (config.py가 있는 폴더 기준)
+    return str(BASE_DIR / default_path)
 
 
 # ---------- 모델 / 카메라 ----------
@@ -63,11 +62,18 @@ COOLDOWN_SEC = 0.8
 
 # ---------- 제스처 라벨 -> 동작 매핑 ----------
 GESTURE_ACTIONS = {
-    "right": "prev",
-    "left": "next",
-    "palm": "start",
-    "fist": "end",
+    "right": "next",      # 검지로 오른쪽 가리키기 -> 다음 슬라이드
+    "left": "prev",       # 검지로 왼쪽 가리키기 -> 이전 슬라이드
+    "palm": "start",      # 손가락 5개 펴기 -> 슬라이드쇼 시작 (F5)
+    "fist": "end",        # 주먹 -> 슬라이드쇼 종료 (Esc)
 }
+
+# ---------- 키포인트 기반 제스처 판별 (pose 모델용) ----------
+USE_KEYPOINT_GESTURES = True   # pose 모델이면 관절 점으로 palm/fist/left/right 판별
+FINGER_EXT_RATIO = 1.15        # 손끝이 PIP보다 손목에서 이 배수 이상 멀면 '펴짐' (손가락 판정이 흔들리면 조절)
+THUMB_EXT_RATIO = 0.6          # 엄지 끝~검지 뿌리 거리 / 손바닥 크기 가 이보다 크면 '펴짐'
+PALM_REQUIRE_THUMB = False     # True: 엄지까지 펴야 palm (5개), False: 4개만 펴도 palm
+POINT_HORIZONTAL_RATIO = 1.0   # 검지가 가로(좌/우)로 향해야 하는 정도 (클수록 더 수평이어야 함)
 
 # ---------- 화면에 잠깐 뜨는 안내 문구 ----------
 ACTION_LABELS = {
@@ -107,15 +113,18 @@ POINTER_RADIUS = 16
 PEN_COLOR = "#ff3b30"
 PEN_WIDTH = 7
 
-# ---------- 카메라 상태 표시 ----------
+# ---------- 카메라 ON/OFF 표시 (동작 창 오른쪽 위 배지) ----------
 SHOW_CAMERA_STATUS = True
 
 CAMERA_STATUS_LABELS = {
-    "connected": "CAMERA CONNECTED",
-    "disconnected": "CAMERA DISCONNECTED",
+    "connected": "ON",
+    "disconnected": "OFF",
 }
 
 CAMERA_STATUS_COLORS = {
     "connected": "#16a34a",
     "disconnected": "#dc2626",
 }
+
+CAMERA_RETRY_SEC = 3          # 카메라가 꺼진 상태에서 재연결을 시도하는 간격(초)
+CAMERA_FAIL_LIMIT = 30        # 프레임을 이만큼 연속으로 못 읽으면 '연결 끊김'으로 판단
